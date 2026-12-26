@@ -2,12 +2,36 @@ from logic import *
 import shutil
 import ctypes
 from ctypes import wintypes
+from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 import style
 from PySide6.QtCore import Qt, QSize, QDir
 from PySide6.QtGui import QColor, QCursor
 from PySide6.QtWidgets import QGroupBox, QSplitter, QTreeView, QLabel, QListWidgetItem
 import constants
 from TagManagerDialog import TagManagerDialog
+
+
+def _check_filename(name):
+    if not name or name.rstrip(' .') != name or any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name):
+        raise ValueError("Enter a valid Windows filename.")
+    if Path(name).is_reserved():
+        raise ValueError("This filename is reserved by Windows.")
+
+
+def _move_files_without_replace(pairs):
+    for source, target in pairs:
+        if target.exists():
+            raise FileExistsError(f"Destination already exists: {target}")
+    completed = []
+    try:
+        for source, target in pairs:
+            source.rename(target)
+            completed.append((source, target))
+    except OSError:
+        for source, target in reversed(completed):
+            target.rename(source)
+        raise
 
 try:
     from PySide6.QtGui import QFileSystemModel
@@ -28,24 +52,12 @@ def _phys_cursor_pos():
 def _hwnd_at(phys_x, phys_y):
     return ctypes.windll.user32.WindowFromPoint(wintypes.POINT(phys_x, phys_y))
 
-def _is_max_viewport(hwnd):
-    """True if hwnd is anywhere inside the 3ds Max main window."""
-    try:
-        from qtmax import GetQMaxMainWindow
-        max_hwnd = int(GetQMaxMainWindow().winId())
-        check = hwnd
-        for _ in range(25):
-            if check == max_hwnd:
-                return True
-            parent = ctypes.windll.user32.GetParent(check)
-            if not parent:
-                break
-            check = parent
-        return False
-    except Exception:
-        buf = ctypes.create_unicode_buffer(256)
-        ctypes.windll.user32.GetClassNameW(hwnd, buf, 256)
-        return any(k in buf.value for k in ["ViewExWnd", "AfxFrameOrView"])
+def _viewport_under_window(hwnd, viewport_handles):
+    while hwnd:
+        if hwnd in viewport_handles:
+            return hwnd
+        hwnd = ctypes.windll.user32.GetParent(hwnd)
+    return None
 
 def _screen_to_local(hwnd, phys_x, phys_y):
     """Physical screen coords → client-area coords of hwnd (DPI-safe via ScreenToClient)."""
@@ -113,6 +125,7 @@ class DraggableMaterialList(QListWidget):
         self._dragging      = False
         self._cursor_set    = False
         self._overlay       = None
+        self._viewport_handles = {}
         self._poll          = QTimer(self)
         self._poll.timeout.connect(self._tick)
 
@@ -149,6 +162,21 @@ class DraggableMaterialList(QListWidget):
     # --- Drag lifecycle ---
 
     def _begin(self):
+        from pymxs import runtime as rt
+
+        viewport = rt.viewport
+        original = viewport.activeViewport
+        self._viewport_handles.clear()
+        try:
+            for index in range(1, viewport.numViews + 1):
+                viewport.activeViewport = index
+                if viewport.activeViewport != index:
+                    continue
+                handle = int(viewport.getHWnd())
+                if handle and ctypes.windll.user32.IsWindowVisible(handle):
+                    self._viewport_handles[handle] = index
+        finally:
+            viewport.activeViewport = original
         self._dragging   = True
         self._cursor_set = True
         mat_name = self._drag_item.data(Qt.UserRole).split("::")[-1]
@@ -178,14 +206,14 @@ class DraggableMaterialList(QListWidget):
 
         # Update cursor shape (physical coords for accurate Win32 hit-test)
         px, py = _phys_cursor_pos()
-        over_max = _is_max_viewport(_hwnd_at(px, py))
+        over_max = _viewport_under_window(_hwnd_at(px, py), self._viewport_handles)
         QApplication.changeOverrideCursor(
             Qt.DragCopyCursor if over_max else Qt.ForbiddenCursor
         )
 
     def _drop(self, phys_x, phys_y):
-        hwnd = _hwnd_at(phys_x, phys_y)
-        if not hwnd or not _is_max_viewport(hwnd):
+        hwnd = _viewport_under_window(_hwnd_at(phys_x, phys_y), self._viewport_handles)
+        if not hwnd:
             self.browser.show_status_message(
                 "Drop cancelled — cursor not over a 3ds Max viewport.", "orange"
             )
@@ -197,7 +225,19 @@ class DraggableMaterialList(QListWidget):
 
         # Physical viewport-local coords → what mapScreenToWorldRay expects
         vp_x, vp_y = _screen_to_local(hwnd, phys_x, phys_y)
-        self._assign(mat_path, mat_name, int(vp_x), int(vp_y))
+        from pymxs import runtime as rt
+
+        viewport = rt.viewport
+        original = viewport.activeViewport
+        try:
+            viewport.activeViewport = self._viewport_handles[hwnd]
+            if int(viewport.getHWnd()) != hwnd:
+                raise RuntimeError("The target viewport is no longer available.")
+            self._assign(mat_path, mat_name, int(vp_x), int(vp_y))
+        except Exception as error:
+            self.browser.show_status_message(f"Drop failed: {error}", "red")
+        finally:
+            viewport.activeViewport = original
 
     def _assign(self, mat_path, mat_name, vp_x, vp_y):
         try:
@@ -283,11 +323,11 @@ class AssetBrowserWidget(QWidget):
         self.thumbnail_queue = deque()
         self.thumbnail_running = False
         self.thumbnail_processing = False
+        self.thumbnail_failed = False
+        self.active_thumbnail_jobs = set()
         self.render_queue = deque()
         self.is_rendering = False
-        self._move_in_progress = False
         self.material_class_cache = {}
-        self.context_menu = None
         
         self.config = load_config()
         self.active_render_engine = self.detect_active_render_engine()        
@@ -566,6 +606,7 @@ class AssetBrowserWidget(QWidget):
                 "standard_surface", "aistandard", "aistandardsurface",
                 "physicalmaterial", "standard" # <-- Add these
             ],
+            "cycles": ["Cycles_Principled", "physicalmaterial", "standard"],
             "fstorm": [
                 "FStormLightMat", "FStorm", "FStormMixMat","FStormOverrideMat", "FStormPortal",
                 "FStormProjectMat", "FStormSwitchMat", "FStormVolumeMat",
@@ -643,6 +684,8 @@ class AssetBrowserWidget(QWidget):
                 return "fstorm"
             elif "arnold" in engine:
                 return "arnold"
+            elif "cycles" in engine:
+                return "cycles"
             elif "v_ray" in engine:
                 return "vray"
             elif "corona" in engine:
@@ -666,8 +709,8 @@ class AssetBrowserWidget(QWidget):
         self.show_status_message("Checking material database...", "orange")
         
         # check Json if exist
+        loaded_db = load_material_db(self.root_path)
         if not force_rescan:
-            loaded_db = load_material_db(self.root_path)
             if loaded_db and len(loaded_db) > 0:
                 self.material_cache = loaded_db
                 self.show_status_message(f"Loaded {len(self.material_cache)} materials from cache.", "green")
@@ -675,6 +718,8 @@ class AssetBrowserWidget(QWidget):
             
         self.show_status_message("Scanning folders and building database... Please wait.", "orange")
         self.material_cache = []
+        old_tags = {(Path(item['mat_path']), item['name']): item.get('tags', [])
+                    for item in loaded_db}
         
         try:
             for root, dirs, files in os.walk(self.root_path):
@@ -685,13 +730,7 @@ class AssetBrowserWidget(QWidget):
                         thumbnail_path = os.path.join(root, f"{mat_name}.jpg").replace("\\", "/")
                         
                         
-                        existing_tags = []
-                        if force_rescan:
-                            old_db = load_material_db(self.root_path)
-                            if old_db:
-                                old_item = next((i for i in old_db if i["mat_path"] == mat_path and i["name"] == mat_name), None)
-                                if old_item:
-                                    existing_tags = old_item.get("tags", [])
+                        existing_tags = old_tags.get((Path(mat_path), mat_name), [])
 
                         self.material_cache.append({
                             "name": mat_name,
@@ -706,6 +745,27 @@ class AssetBrowserWidget(QWidget):
             
         except Exception as e:
             print(f"[ERROR] Failed to build cache: {e}")
+
+    def update_cached_paths(self, source, target=None, *, material_name=None, old_name=None):
+        source = Path(source).resolve()
+        target = Path(target).resolve() if target is not None else None
+        updated = []
+        for item in self.material_cache:
+            path = Path(item['mat_path']).resolve()
+            if not path.is_relative_to(source) or (old_name is not None and item['name'] != old_name):
+                updated.append(item)
+                continue
+            if target is None:
+                continue
+            new_path = target / path.relative_to(source)
+            name = material_name or item['name']
+            updated.append({**item, 'name': name, 'lower_name': name.lower(),
+                            'mat_path': new_path.as_posix(),
+                            'thumbnail_path': new_path.with_name(f'{name}.jpg').as_posix()})
+        self.material_cache = updated
+        self.material_class_cache.clear()
+        if not save_material_db(self.root_path, updated):
+            self.log_status("Could not save the updated material database.", "error")
 
 # ==========================
 # Material class allowed
@@ -770,41 +830,17 @@ class AssetBrowserWidget(QWidget):
 # Assign with select  Object
 # ==========================
     def assign_material_to_selection(self, mat_path, mat_name):
-        try:
-            print(f"[DEBUG] Assigning material: {mat_name} from {mat_path}")
-            from pymxs import runtime as rt
+        from pymxs import runtime as rt
 
-            lib = rt.loadTempMaterialLibrary(mat_path)
-            if not lib:
-                print(f"[ERROR] Cannot load material library: {mat_path}")
-                return
-
-            print(f"[DEBUG] Material library loaded. Count: {lib.count}")
-            target_mat = None
-            for i in range(lib.count):
-                print(f"[DEBUG] Checking material: {lib[i].name}")
-                if lib[i].name == mat_name:
-                    target_mat = lib[i]
-                    break
-
-            if not target_mat:
-                print(f"[ERROR] Material '{mat_name}' not found in library.")
-                return
-
-            selected_nodes = rt.selection
-            if not selected_nodes:
-                print("[INFO] No objects selected.")
-                return
-
-            print(f"[DEBUG] Assigning to {len(selected_nodes)} objects.")
-            for node in selected_nodes:
-                node.material = target_mat
-                print(f"[INFO] Assigned to: {node.name}")
-
-            print(f"[INFO] Successfully assigned material '{mat_name}' to selected objects.")
-
-        except Exception as e:
-            print(f"[ERROR] assign_material_to_selection failed: {e}")  
+        library = rt.loadTempMaterialLibrary(mat_path)
+        material = next((entry for entry in library if entry.name == mat_name), None) if library else None
+        if material is None:
+            raise RuntimeError(f"Material '{mat_name}' was not found in {mat_path}.")
+        nodes = list(rt.selection)
+        if not nodes:
+            raise RuntimeError("Select at least one scene object.")
+        for node in nodes:
+            node.material = material
 
 
 # ==========================
@@ -825,177 +861,74 @@ class AssetBrowserWidget(QWidget):
 # Move selected materials to folder (multi-material safe)
 # ==========================
     def move_selected_materials_to_folder(self):
-        import os
-        import shutil
-        from PySide6.QtWidgets import QFileDialog, QMessageBox
-
         items = self.asset_list.selectedItems()
         if not items:
             return
-
-        destination = QFileDialog.getExistingDirectory(self, "Select Destination Folder", self.root_path)
-        if not destination or not destination.startswith(self.root_path):
-            QMessageBox.warning(self, "Invalid Destination", "You can only move items inside the material root folder.")
+        destination = self.select_material_destination()
+        if destination is None:
             return
 
+        errors = []
         for item in items:
             data = item.data(Qt.UserRole)
             if not data or "::" not in data:
                 continue
-
-            mat_path, mat_name = data.split("::")
-
-            # Real File [mat_name].mat
-            actual_file = os.path.join(os.path.dirname(mat_path), f"{mat_name}.mat")
-
-            if not os.path.exists(actual_file):
-                print(f"[WARNING] File not found: {actual_file}")
-                continue
-
+            source_path, name = data.split("::", 1)
             try:
-                destination_file = os.path.join(destination, f"{mat_name}.mat")
-                shutil.move(actual_file, destination_file)
-                print(f"[MOVE] {mat_name} ? {destination}")
-
-                # --- Move thumbnail if exists ---
-                mat_dir = os.path.dirname(mat_path)
-                found_thumb = False
-                for file in os.listdir(mat_dir):
-                    if file.lower().endswith(".jpg") and file.startswith(mat_name):
-                        thumb_src = os.path.join(mat_dir, file)
-                        thumb_dest = os.path.join(destination, file)
-                        shutil.move(thumb_src, thumb_dest)
-                        print(f"[THUMB] Moved thumbnail: {thumb_src} ? {thumb_dest}")
-                        found_thumb = True
-                        break
-                if not found_thumb:
-                    print(f"[THUMB] No thumbnail found for material: {mat_name}")
-
-            except Exception as e:
-                print(f"[ERROR] Failed to move {mat_name}: {e}")
-
+                self.move_material_files(source_path, name, destination)
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
         self.load_folder(self.current_path)
-    
-# ==========================
-# Move .mat Material File
-# ==========================
-    def move_material_to_folder(self, path):
-        if self._move_in_progress:
-            print("[DEBUG] Move already in progress. Skipping duplicate.")
+        if errors:
+            QMessageBox.warning(self, "Some materials could not be moved", "\n".join(errors))
+
+    def select_material_destination(self):
+        selected = QFileDialog.getExistingDirectory(self, "Select Destination Folder", self.root_path)
+        if not selected:
+            return None
+        destination = Path(selected).resolve()
+        if not destination.is_relative_to(Path(self.root_path).resolve()):
+            QMessageBox.warning(self, "Invalid Destination", "You can only move items inside the material root folder.")
+            return None
+        return destination
+
+    def move_material_files(self, source_path, name, destination):
+        _check_filename(name)
+        source = Path(source_path)
+        root = Path(self.root_path).resolve()
+        if not source.resolve().is_relative_to(root) or not destination.resolve().is_relative_to(root):
+            raise ValueError("Materials can only be moved within the material root folder.")
+        self.ensure_no_active_thumbnail(source)
+        target = destination / f"{name}.mat"
+        if source.resolve() == target.resolve():
             return
-        self._move_in_progress = True
+        preview = source.with_name(f"{name}.jpg")
+        new_preview = target.with_suffix(".jpg")
+        if new_preview.exists():
+            raise FileExistsError(f"Destination already exists: {new_preview}")
+        pairs = [(source, target)]
+        if preview.is_file():
+            pairs.append((preview, new_preview))
+        _move_files_without_replace(pairs)
+        self.update_cached_paths(source, target, material_name=name)
 
+    def move_material_to_folder(self, path):
+        source, name = path.split("::", 1)
+        destination = self.select_material_destination()
+        if destination is None:
+            return
         try:
-            mat_path, mat_name = path.split("::")
-            mat_dir = os.path.dirname(mat_path)
-
-            destination = QFileDialog.getExistingDirectory(self, "Select Destination Folder", self.root_path)
-            if not destination or not destination.startswith(self.root_path):
-                QMessageBox.warning(self, "Invalid Destination", "You can only move items inside the material root folder.")
-                return
-
-            new_mat_path = os.path.join(destination, f"{mat_name}.mat").replace("\\", "/")
-            mat_path_escaped = repr(mat_path).replace("'", '"')
-            new_mat_path_escaped = repr(new_mat_path).replace("'", '"')
-
-            print(f"[DEBUG] Moving material: {mat_name}")
-            print(f"[DEBUG] From: {mat_path}")
-            print(f"[DEBUG] To: {new_mat_path}")
-
-            ms_code = f'''
-                try (
-                    print "*** MOVE DEBUG START ***"
-                    local src = loadTempMaterialLibrary @{mat_path_escaped}
-                    print ("[MS] Source loaded: " + src.count as string)
-
-                    local dst_path = @{new_mat_path_escaped}
-                    local dst = if doesFileExist dst_path then loadTempMaterialLibrary dst_path else MaterialLibrary()
-                    print ("[MS] Destination lib loaded: " + dst.count as string)
-
-                    local found = undefined
-                    for i = src.count to 1 by -1 do (
-                        print ("[MS] Checking: " + src[i].name)
-                        if src[i].name == "{mat_name}" then (
-                            found = src[i]
-                            deleteItem src i
-                            print ("[MS] Found and deleted from source.")
-                            exit
-                        )
-                    )
-
-                    if found != undefined then (
-                        append dst found
-                        print ("[MS] Appended to destination.")
-                        saveTempMaterialLibrary dst dst_path
-                        print ("[MS] Saved destination.")
-                        saveTempMaterialLibrary src @{mat_path_escaped}
-                        print ("[MS] Saved source.")
-
-                        if src.count == 0 then (
-                            print ("[MS] Source is now empty.")
-                            "EMPTY"
-                        ) else (
-                            "OK"
-                        )
-                    ) else (
-                        print ("[MS] Material not found!")
-                        "NOT_FOUND"
-                    )
-                ) catch (
-                    print "*** MOVE DEBUG ERROR ***"
-                    print (getCurrentException())
-                    "ERROR"
-                )
-            '''
-
-            from pymxs import runtime as rt
-            result = rt.execute(ms_code)
-            print(f"[DEBUG] MaxScript result: {result}")
-            if result == "EMPTY":
-                if os.path.exists(mat_path):
-                    os.remove(mat_path)
-                    print(f"[CLEANUP] Deleted empty .mat file: {mat_path}")
-            elif result != "OK":
-                raise Exception(f"MaxScript failed: {result}")
-                
-            
-            # ? RIGHT HERE
-            if self.context_menu:
-                self.context_menu.close()
-                self.context_menu = None
-
-            # Move thumbnail if it exists
-            try:
-                found_thumb = False
-                for file in os.listdir(mat_dir):
-                    if file.lower().endswith(".jpg") and file.startswith(mat_name):
-                        thumb_src = os.path.join(mat_dir, file)
-                        thumb_dest = os.path.join(destination, file)
-                        shutil.move(thumb_src, thumb_dest)
-                        print(f"[THUMB] Moved thumbnail: {thumb_src} -> {thumb_dest}")
-                        found_thumb = True
-                        break
-                if not found_thumb:
-                    print(f"[THUMB] No thumbnail found for material: {mat_name}")
-            except Exception as e:
-                print(f"[THUMB ERROR] Could not move thumbnail for {mat_name}: {e}")
-            
-
-            # Refresh and clean UI
+            self.move_material_files(source, name, destination)
             self.load_folder(self.current_path)
-            self.asset_list.clearFocus()             # ? prevent right-click triggering again
-            QApplication.processEvents()             # ? flush pending UI events
-            self.show_status_message(f"Moved material '{mat_name}'", "green")
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Move Material", str(error))
 
-        except Exception as e:
-            print(f"[ERROR] Failed to move material: {e}")
-            QMessageBox.critical(self, "Error", f"Failed to move material:\n{e}")
-        finally:
-            self._move_in_progress = False
+    def ensure_no_active_thumbnail(self, path):
+        source = Path(path).resolve()
+        if any(Path(material_path).resolve().is_relative_to(source)
+               for material_path, _ in self.active_thumbnail_jobs):
+            raise OSError("Wait for the current thumbnail render to finish before changing this file or folder.")
 
-# ==========================
-# Static method arnold materials
-# ==========================
     @staticmethod
     def is_arnold_material(mat):
         try:
@@ -1008,248 +941,65 @@ class AssetBrowserWidget(QWidget):
 # ==========================
 # generate thumbnail
 # ==========================
+    def thumbnail_scene_for(self, class_name):
+        if class_name.startswith("cycles_"):
+            return "Cycles.max"
+        for engine, filename in (
+            ("octane", "Octane.max"), ("redshift", "RedShift.max"), ("fstorm", "FStorm.max"),
+            ("corona", "Corona.max"), ("vray", "Vray.max"), ("arnold", "Arnold.max"),
+        ):
+            native_classes = (token.lower() for token in self.allowed_classes.get(engine, [])
+                              if token.lower() not in ("physicalmaterial", "standard"))
+            if any(token in class_name for token in native_classes):
+                return filename
+        return "Scanline.max"
+
+    def thumbnail_scene_for_job(self, rt, mat_path, mat_name):
+        library = rt.loadTempMaterialLibrary(mat_path)
+        material = next((entry for entry in library if entry.name == mat_name), None) if library else None
+        if material is None:
+            raise RuntimeError(f"Material '{mat_name}' was not found in {mat_path}.")
+        return self.thumbnail_scene_for(str(rt.classOf(material)).lower())
+
     def generate_thumbnail(self, mat_path, mat_name, callback=None):
-        print(f"[GENERATE] Starting thumbnail for: {mat_name}")
-        original_renderer = None
         try:
-            import inspect, re, os
             from pymxs import runtime as rt
+            from octane_thumbnails import start_batch
 
-            current_dir = os.path.dirname(inspect.getfile(inspect.currentframe()))
-            scene_dir = os.path.join(current_dir, "etc", "3dfile")
-
-            # Load material
-            self.log_status(f"[DEBUG] Loading material from: {mat_path} / name: {mat_name}")
-            lib = rt.loadTempMaterialLibrary(mat_path)
-            mat = None
-            for i in range(lib.count):
-                if lib[i].name == mat_name:
-                    mat = lib[i]
+            filename = self.thumbnail_scene_for_job(rt, mat_path, mat_name)
+            scene = Path(__file__).resolve().parent / "etc" / "3dfile" / filename
+            if not scene.is_file():
+                raise FileNotFoundError(f"Thumbnail scene was not found: {scene}")
+            jobs = [(mat_path, mat_name)]
+            for path, name in self.thumbnail_queue:
+                try:
+                    if self.thumbnail_scene_for_job(rt, path, name) != filename:
+                        break
+                except Exception:
                     break
+                jobs.append((path, name))
 
-            if not mat:
-                self.log_status(f"[ERROR] Material '{mat_name}' not found in {mat_path}", "error")
-                return
-
-            # Determine render engine type based on material class
-            class_name = str(rt.classOf(mat)).lower()
-            
-            # --- START MODIFICATION FOR NUANCED ENGINE DETECTION ---
-            # Define truly native Octane classes that require Octane.max scene
-            # These are Octane's specific material types, EXCLUDING generic physical/standard materials
-            octane_native_specific_classes = [
-                cls.lower() for cls in self.allowed_classes.get("octane", [])
-                if cls.lower() not in ["physicalmaterial", "standard"]
-            ]
-            
-            # Check if the material is one of these truly native Octane-specific materials
-            is_octane_material_for_scene = any(cls in class_name for cls in octane_native_specific_classes)
-
-            # Define native Redshift classes
-            redshift_classes = [
-                cls.lower() for cls in self.allowed_classes.get("redshift", [])
-                if cls.lower() not in ["physicalmaterial", "standard"]            
-            ]
-            # Check if the material is one of these truly native Redshift-specific materials
-            is_redshift_material = any(cls in class_name for cls in redshift_classes)
-
-            # Define native FStorm classes
-            fstorm_classes = [
-                cls.lower() for cls in self.allowed_classes.get("fstorm", [])
-                if cls.lower() not in ["physicalmaterial", "standard"]
-            ]
-            # Check if the material is one of these truly native fstorm-specific materials
-            is_fstorm_material = any(cls in class_name for cls in fstorm_classes)
-
-            # Define native Corona classes
-            corona_classes = [
-                cls.lower() for cls in self.allowed_classes.get("corona", [])
-                if cls.lower() not in ["physicalmaterial", "standard"]
-            ]
-            # Check if the material is one of these truly native Corona-specific materials
-            is_corona_material = any(cls in class_name for cls in corona_classes)
-
-            # Define native Vray classes
-            vray_classes = [
-                cls.lower() for cls in self.allowed_classes.get("vray", [])
-                if cls.lower() not in ["physicalmaterial", "standard"]
-            ]
-            # Check if the material is one of these truly native Vray-specific materials
-            is_vray_material = any(cls in class_name for cls in vray_classes)
-            # --- END MODIFICATION FOR NUANCED ENGINE DETECTION ---
-
-            # Thumbnail path
-            mat_clean = re.sub(r'[^\w\-_\.]', '_', mat_name)
-            thumb_name = f"{mat_name}.jpg"
-            thumb_path = os.path.join(os.path.dirname(mat_path), thumb_name).replace("\\", "/")
-            self.log_status(f"[DEBUG] Thumbnail output path: {thumb_path}")
-
-            if not running_inside_3dsmax():
-                self.log_status("[ERROR] This must run inside 3ds Max.", "error")
-                return
-
-            original_renderer = rt.renderers.current
-
-            # === Render with specific scene for truly native supported engine materials ===
-            scene_file = None
-            engine_label = "Generic/Scanline" # Default
-            
-            if is_octane_material_for_scene: # Use the new, more specific check
-                scene_file = os.path.join(scene_dir, "Octane.max").replace("\\", "/")
-                engine_label = "Octane"
-                try:
-                    # Ensure Octane is the active renderer for truly native Octane materials
-                    rt.renderers.current = rt.Octane_Renderer()
-                except Exception as e:
-                    self.log_status(f"[WARNING] Could not set Octane Renderer: {e}", "warning")
-            elif is_redshift_material:
-                scene_file = os.path.join(scene_dir, "RedShift.max").replace("\\", "/")
-                engine_label = "Redshift"
-                try:
-                    rt.renderers.current = rt.Redshift_Renderer()
-                except Exception as e:
-                    self.log_status(f"[WARNING] Could not set Redshift Renderer: {e}", "warning")
-            elif is_fstorm_material:
-                scene_file = os.path.join(scene_dir, "FStorm.max").replace("\\", "/")
-                engine_label = "FStorm"
-                try:
-                    rt.renderers.current = rt.FStorm_Renderer()
-                except Exception as e:
-                    self.log_status(f"[WARNING] Could not set FStorm Renderer: {e}", "warning")
-            elif is_corona_material:
-                scene_file = os.path.join(scene_dir, "Corona.max").replace("\\", "/")
-                engine_label = "Corona"
-                try:
-                    rt.renderers.current = rt.CoronaRenderer() 
-                except Exception as e:
-                    self.log_status(f"[WARNING] Could not set Corona Renderer: {e}", "warning")
-            elif is_vray_material:
-                scene_file = os.path.join(scene_dir, "Vray.max").replace("\\", "/")
-                engine_label = "Vray"
-                try:
-                    rt.renderers.current = rt.V_Ray_Renderer()
-                except Exception as e:
-                    self.log_status(f"[WARNING] Could not set Vray Renderer: {e}", "warning")
-            else:
-                # If not a truly native specific renderer material, use a generic scene and force Scanline
-                # This handles PhysicalMaterials, Standard materials, and Matcaps (which are PhysicalMaterials with OSL)
-                try:
-                    rt.renderers.current = rt.Default_Scanline_Renderer() # Explicitly set to Scanline
-                    self.log_status("[DEBUG] Forced renderer to Default Scanline for generic material.")
-                except Exception as e:
-                    self.log_status(f"[WARNING] Could not set Default Scanline Renderer: {e}", "warning")
-
-
-            if scene_file:
-                # Render using a pre-saved scene file
-                self.log_status(f"[DEBUG] Scene file selected: {scene_file}")
-                if not os.path.isfile(scene_file):
-                    self.log_status(f"[ERROR] Scene file does not exist: {scene_file}", "error")
-                    return
-
-                self.log_status(f"[INFO] Rendering inside 3ds Max ({engine_label})...")
-                rt.loadMaxFile(scene_file, quiet=True)
-
-                sphere = rt.getNodeByName("Sphere001")
-                cylinder = rt.getNodeByName("Cylinder001")
-
-                if sphere and cylinder:
-                    sphere.material = mat
-                    cylinder.material = mat
-                    self.log_status("[DEBUG] Materials assigned. Starting render...")
-
-                    rt.render(width=128, height=128, vfb=False, outputfile=thumb_path)
-
-                    if os.path.exists(thumb_path):
-                        self.log_status(f"[SUCCESS] Thumbnail rendered at: {thumb_path}")
-                    else:
-                        self.log_status("[ERROR] Render did not produce output.", "error")
-                    
-                    self.log_status("[DEBUG] Calling resetMaxFile...")
-                    rt.resetMaxFile(rt.name("noPrompt"))
-                    self.log_status("[DEBUG] resetMaxFile done.")
-                else:
-                    self.log_status("[ERROR] Scene objects not found: Sphere001 or Cylinder001", "error")
-                    return
-            else:
-                # === Non-specific renderer material (e.g., Physical, Standard, Matcap): Procedural scene render with Scanline ===
-                try:
-                    thumb_width, thumb_height = 128, 128
-                    rt.renderWidth = thumb_width
-                    rt.renderHeight = thumb_height
-
-                    # Create simple scene for generic materials
-                    sphere = rt.sphere(radius=25, segments=32, pos=rt.Point3(0, 0, 0)) 
-                    sphere.material = mat
-                    uvwmod = rt.UVWMap()
-                    uvwmod.mapping = rt.Name("spherical")
-                    rt.addModifier(sphere, uvwmod)
-
-                    bg = rt.plane(length=300, width=300)
-                    bg.rotation = rt.eulerangles(-50, 0, 0)
-                    bg.position = rt.Point3(0, 35, 0)
-                    uv_texture_path = os.path.join(scene_dir, "UVChecke.png").replace("\\", "/")
-
-                    if os.path.exists(uv_texture_path):
-                        tex = rt.Bitmaptexture()
-                        tex.filename = uv_texture_path
-                        bg_mat = rt.standardMaterial() # Use StandardMaterial for Scanline compatibility
-                        bg_mat.diffuseMap = tex
-                    else:
-                        bg_mat = rt.standardMaterial() # Fallback to a simple grey standard material
-                        bg_mat.diffuse = rt.color(100, 100, 100) # Neutral grey
-
-                    bg.material = bg_mat
-                    uvw_bg = rt.UVWMap()
-                    uvw_bg.mapping = rt.Name("planar")
-                    rt.addModifier(bg, uvw_bg)
-
-                    # Use a standard Omni light for generic scene
-                    light = rt.omniLight()
-                    light.position = rt.Point3(50, -80, 100)
-
-                    cam = rt.freeCamera()
-                    cam.position = rt.Point3(0, -70, 40)
-                    cam.target = sphere
-                    rt.viewport.setCamera(cam)
-                    cam.depthOfField = False
-
-                    self.log_status("[INFO] Rendering generic scene with Scanline...")
-                    rt.render(camera=cam, width=thumb_width, height=thumb_height, vfb=False, outputfile=thumb_path)
-
-                    if os.path.exists(thumb_path):
-                        self.log_status(f"[SUCCESS] Thumbnail saved: {thumb_path}")
-                    else:
-                        self.log_status(f"[ERROR] Thumbnail NOT saved: {thumb_path}", "error")
-
-                    # Clean up scene
-                    rt.delete(sphere)
-                    rt.delete(bg)
-                    rt.delete(light)
-                    rt.delete(cam)
-
-                except Exception as e:
-                    self.log_status(f"[EXCEPTION] Generic thumbnail render failed: {e}", "error")
-
-        except Exception as e:
-            self.log_status(f"[ERROR] Thumbnail generation failed: {e}", "error")
-        finally:
-            # Always restore the original renderer
-            if original_renderer is not None:
-                try:
-                    rt.renderers.current = original_renderer
-                    self.log_status(f"[DEBUG] Restored renderer to: {str(original_renderer)}")
-                except Exception as e:
-                    self.log_status(f"[WARNING] Could not restore original renderer: {e}", "warning")
-
-            if getattr(self, 'thumbnail_dialog', None):
-                try:
-                    self.thumbnail_dialog.close()
-                except Exception as e:
-                    self.log_status(f"[WARNING] Could not close thumbnail dialog: {e}", "warning")
-                self.thumbnail_dialog = None
-            self.show_status_message("Ready", "orange")
+            executable = Path(rt.getDir(rt.Name("maxroot"))) / "3dsmaxbatch.exe"
+            start_batch(executable, scene, jobs, self.finish_thumbnail_batch)
+            self.active_thumbnail_jobs.update(jobs)
+            for _ in jobs[1:]:
+                self.thumbnail_queue.popleft()
+            self.status_label.setText(f"Rendering {len(jobs)} thumbnail(s) with {scene.stem}...")
+        except Exception as error:
+            self.thumbnail_failed = True
+            self.log_status(f"Thumbnail generation failed: {error}", "error")
             self.process_next_thumbnail()
+
+    def finish_thumbnail_batch(self, report):
+        self.active_thumbnail_jobs.clear()
+        for path in report["completed"]:
+            self.log_status(f"Thumbnail rendered at: {path}")
+        for name, reason in report["failed"]:
+            self.log_status(f"Thumbnail for '{name}' failed: {reason}", "error")
+        if report.get("error"):
+            self.log_status(f"Thumbnail batch failed: {report['error']}", "error")
+        self.thumbnail_failed |= bool(report["failed"] or report.get("error"))
+        self.process_next_thumbnail()
 
 # ==========================
 # Generate Matcaps From Images
@@ -1565,6 +1315,8 @@ class AssetBrowserWidget(QWidget):
 # enqueue_thumbnail 
 # ==========================   
     def enqueue_thumbnail(self, mat_path, mat_name):
+        if (mat_path, mat_name) in self.active_thumbnail_jobs:
+            return
         print(f"[QUEUE] Enqueuing thumbnail: {mat_name}")
         self.thumbnail_queue.append((mat_path, mat_name))
 
@@ -1577,6 +1329,7 @@ class AssetBrowserWidget(QWidget):
         # if was free
         if not self.thumbnail_running:
             self.thumbnail_running = True
+            self.thumbnail_failed = False
             self.process_next_thumbnail()
             
 # ==========================  
@@ -1585,6 +1338,7 @@ class AssetBrowserWidget(QWidget):
     def process_next_thumbnail(self):
         if not self.thumbnail_queue:
             self.thumbnail_running = False
+            self.thumbnail_processing = False
 
             if getattr(self, 'thumbnail_dialog', None):
                 try:
@@ -1594,8 +1348,10 @@ class AssetBrowserWidget(QWidget):
                 self.thumbnail_dialog = None
 
             self.log_status("[QUEUE] Done. No more items.")
+            if self.thumbnail_failed:
+                self.show_status_message("Some thumbnails could not be generated. See the MAXScript Listener.", "orange")
+                return
             self.show_status_message("Thumbnails generated successfully.", "green")
-            self.status_label.setText("Ready")
             
             # ?? Refresh UI to show new thumbnails
             self.load_folder(self.current_path)
@@ -1770,61 +1526,93 @@ class AssetBrowserWidget(QWidget):
 # Rename And Delete Material
 # ==========================
     def delete_material(self, mat_path, mat_name):
-        
         from pymxs import runtime as rt
-        from PySide6.QtWidgets import QMessageBox
-        import os
 
-        confirm = QMessageBox.question(self, "Delete Material", f"Delete material '{mat_name}'?", QMessageBox.Yes | QMessageBox.No)
-        if confirm != QMessageBox.Yes: return
-
-        ms_code = f'''
-        try (
-            local lib = loadTempMaterialLibrary @"{mat_path}"
-            for i = lib.count to 1 by -1 do (
-                if lib[i].name == "{mat_name}" then deleteItem lib i
-            )
-            saveTempMaterialLibrary lib @"{mat_path}"
-            true
-        ) catch ( false )
-        '''
-        if rt.execute(ms_code):
-            
-            thumb_path = os.path.join(os.path.dirname(mat_path), f"{mat_name}.jpg")
-            if os.path.exists(thumb_path): os.remove(thumb_path)
+        confirm = QMessageBox.question(self, "Delete Material", f"Delete material '{mat_name}'?",
+                                       QMessageBox.Yes | QMessageBox.No)
+        if confirm != QMessageBox.Yes:
+            return
+        path = Path(mat_path)
+        try:
+            self.ensure_no_active_thumbnail(path)
+            library = rt.loadTempMaterialLibrary(path.as_posix())
+            index = next((i for i, entry in enumerate(library, 1) if entry.name == mat_name), None)
+            if index is None:
+                raise RuntimeError(f"Material '{mat_name}' was not found.")
+            rt.deleteItem(library, index)
+            with TemporaryDirectory(dir=path.parent, prefix=".mab-delete-") as folder:
+                replacement = Path(folder) / "updated.mat"
+                if not rt.saveTempMaterialLibrary(library, replacement.as_posix()) or not replacement.is_file():
+                    raise RuntimeError("3ds Max could not save the material library.")
+                replacement.replace(path)
+            self.update_cached_paths(path, old_name=mat_name)
+            path.with_name(f"{mat_name}.jpg").unlink(missing_ok=True)
             self.load_folder(self.current_path)
             self.show_status_message(f"Deleted material '{mat_name}'", "orange")
+        except Exception as error:
+            QMessageBox.critical(self, "Delete Material", str(error))
 
     def rename_material(self, mat_path, old_name):
         from pymxs import runtime as rt
-        from PySide6.QtWidgets import QInputDialog, QMessageBox
-        import os
 
-        new_name, ok = QInputDialog.getText(self, "Rename Material", f"New name for '{old_name}':", text=old_name)
-        if not ok or not new_name or new_name == old_name:
+        new_name, accepted = QInputDialog.getText(self, "Rename Material", f"New name for '{old_name}':", text=old_name)
+        new_name = new_name.strip()
+        if not accepted or not new_name or new_name == old_name:
             return
 
-        ms_code = f'''
-        try (
-            local lib = loadTempMaterialLibrary @"{mat_path}"
-            for i = 1 to lib.count do (
-                if lib[i].name == "{old_name}" then ( lib[i].name = "{new_name}"; exit )
-            )
-            saveTempMaterialLibrary lib @"{mat_path}"
-            true
-        ) catch ( false )
-        '''
-        if rt.execute(ms_code):
-            thumb_dir = os.path.dirname(mat_path)
-            old_thumb = os.path.join(thumb_dir, f"{old_name}.jpg")
-            new_thumb = os.path.join(thumb_dir, f"{new_name}.jpg")
-            if os.path.exists(old_thumb):
-                os.rename(old_thumb, new_thumb)
+        source = Path(mat_path)
+        try:
+            self.ensure_no_active_thumbnail(source)
+            _check_filename(new_name)
+            target = source.with_name(f"{new_name}.mat")
+            preview = source.with_name(f"{old_name}.jpg")
+            new_preview = target.with_suffix(".jpg")
+            for current, proposed in ((source, target), (preview, new_preview)):
+                if current != proposed and proposed.exists():
+                    raise FileExistsError(f"Destination already exists: {proposed}")
+
+            library = rt.loadTempMaterialLibrary(source.as_posix())
+            material = next((entry for entry in library if entry.name == old_name), None)
+            if material is None:
+                raise RuntimeError(f"Material '{old_name}' was not found.")
+            material.name = new_name
+            stage = Path(mkdtemp(dir=source.parent, prefix=".mab-rename-"))
+            backup = stage / "original.backup"
+            parked = stage / "thumbnail.backup"
+            committed = False
+            try:
+                replacement = stage / "updated.mat"
+                if not rt.saveTempMaterialLibrary(library, replacement.as_posix()) or not replacement.is_file():
+                    raise RuntimeError("3ds Max could not save the renamed material.")
+                source.rename(backup)
+                pairs = [(replacement, target)]
+                if preview.is_file():
+                    if preview == new_preview:
+                        preview.rename(parked)
+                        pairs.append((parked, new_preview))
+                    else:
+                        pairs.append((preview, new_preview))
+                _move_files_without_replace(pairs)
+                committed = True
+            except OSError:
+                try:
+                    if backup.exists():
+                        backup.rename(source)
+                    if parked.exists():
+                        parked.rename(preview)
+                except OSError as restore_error:
+                    raise RuntimeError(f"Rename failed. Recovery files are in {stage}.") from restore_error
+                raise
+            finally:
+                if committed or not (backup.exists() or parked.exists()):
+                    shutil.rmtree(stage, ignore_errors=True)
+
+            self.update_cached_paths(source, target, material_name=new_name, old_name=old_name)
             self.load_folder(self.current_path)
             self.show_status_message(f"Renamed '{old_name}' to '{new_name}'", "green")
+        except Exception as error:
+            QMessageBox.critical(self, "Rename Material", str(error))
 
-
-    
 # ==========================
 # double_click
 # ==========================
@@ -1840,7 +1628,10 @@ class AssetBrowserWidget(QWidget):
         elif "::" in path_data:
             mat_path, mat_name = path_data.split("::")
             print(f"Executing INSERT for: {mat_name}")
-            self.assign_material_to_selection(mat_path, mat_name)
+            try:
+                self.assign_material_to_selection(mat_path, mat_name)
+            except Exception as error:
+                self.show_status_message(f"Assign failed: {error}", "red")
 
 # ==========================
 # UP 
@@ -2057,40 +1848,25 @@ class AssetBrowserWidget(QWidget):
                 lib_path = os.path.join(path, f"{folder_name}.mat").replace("\\", "/")
                 files = {f.lower(): f for f in os.listdir(path)}
 
+                import re
+
                 def find_map(keywords):
-                    
-                    valid_files = [f for f in files if f.lower().endswith(('.jpg', '.png', '.jpeg', '.tif', '.exr'))]
-                    
-                    
-                    for name in valid_files:
-                        lower_name = name.lower()
-                        name_no_ext = os.path.splitext(lower_name)[0]
-                        
-                        
-                        for res in ['_8k', '-8k', '_4k', '-4k', '_2k', '-2k', '_1k', '-1k']:
-                            if name_no_ext.endswith(res):
-                                name_no_ext = name_no_ext[:-len(res)]
-                                
-                        for k in keywords:
-                            
-                            if name_no_ext.endswith(k):
-                                return os.path.join(path, files[name])
-                                
-                    
-                    for name in valid_files:
-                        lower_name = name.lower()
-                        name_no_ext = os.path.splitext(lower_name)[0]
-                        for k in keywords:
-                            if f"_{k}" in name_no_ext or f"-{k}" in name_no_ext or f"{k}_" in name_no_ext:
-                                return os.path.join(path, files[name])
-                                
-                    
-                    for name in valid_files:
-                        lower_name = name.lower()
-                        for k in keywords:
-                            if k in lower_name:
-                                return os.path.join(path, files[name])
-                                
+                    candidates = []
+                    for filename in files:
+                        stem, extension = os.path.splitext(files[filename])
+                        extension = extension.lower()
+                        if extension not in ('.jpg', '.png', '.jpeg', '.tif', '.tiff', '.exr'):
+                            continue
+                        stem = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", stem).lower()
+                        stem = re.sub(r"[_. -]+", "_", stem)
+                        stem = re.sub(r"(?:_(?:[1248]k|1[0-9]{3}|map))+$", "", stem)
+                        stem = re.sub(r"(normal|nor|nrm)_(?:dx|gl|directx|opengl)$", r"\1", stem)
+                        stem = stem.replace("base_color", "basecolor")
+                        for priority, keyword in enumerate(keywords):
+                            if stem == keyword or stem.endswith("_" + keyword):
+                                candidates.append((priority, filename))
+                    if candidates:
+                        return os.path.join(path, files[min(candidates)[1]])
                     return None
 
                 # Find all supported maps
@@ -2203,37 +1979,9 @@ class AssetBrowserWidget(QWidget):
         # IF FOLDER
         if is_folder:
             if action == rename_action:
-                
-                input_dialog = QInputDialog(self)
-                input_dialog.setStyleSheet(style.MAIN_STYLE)
-                input_dialog.setWindowTitle("Rename")
-                input_dialog.setLabelText("New name:")
-                input_dialog.setTextValue(item.text())
-                
-                if input_dialog.exec():
-                    new_name = input_dialog.textValue()
-                    if new_name and new_name != item.text():
-                        new_path = os.path.join(os.path.dirname(path), new_name)
-                        try:
-                            os.rename(path, new_path)
-                            self.load_folder(self.current_path)
-                        except Exception as e:
-                            QMessageBox.critical(self, "Error", f"Rename failed: {e}")
-                
-
+                self.rename_folder_path(path)
             elif action == delete_action:
-                confirm = QMessageBox.question(
-                    self, "Delete",
-                    f"Are you sure you want to delete '{item.text()}'?",
-                    QMessageBox.Yes | QMessageBox.No
-                )
-                if confirm == QMessageBox.Yes:
-                    import shutil
-                    try:
-                        shutil.rmtree(path)
-                        self.load_folder(self.current_path)
-                    except Exception as e:
-                        QMessageBox.critical(self, "Error", f"Delete failed: {e}")
+                self.delete_folder_path(path)
 
             elif action == set_icon_action:
                 file_path, _ = QFileDialog.getOpenFileName(self, "Choose Icon", "", "Images (*.png *.jpg *.jpeg *.bmp)")
@@ -2290,156 +2038,48 @@ class AssetBrowserWidget(QWidget):
                 QMessageBox.critical(self, "Error", f"Failed to enqueue thumbnail:\n{e}")
                 
         
-        #Rename Material
+        # Rename Material
         elif is_mat and action == rename_mat_action:
-            try:
-                mat_path, old_name = path.split("::")
-                mat_path = mat_path.replace("\\", "/")
+            self.rename_material(*path.split("::", 1))
 
-                input_dialog = QInputDialog(self)
-                input_dialog.setStyleSheet(style.MAIN_STYLE)
-                input_dialog.setWindowTitle("Rename Material")
-                input_dialog.setLabelText(f"New name for '{old_name}':")
-                input_dialog.setTextValue(old_name)
-                input_dialog.setOkButtonText("Apply")
-
-                if input_dialog.exec():
-                    new_name = input_dialog.textValue().strip()
-                    if not new_name or new_name == old_name:
-                        return
-
-                    from pymxs import runtime as rt
-
-                    # Rename the material in MaxScript
-                    ms_code = f'''
-                    try (
-                        local lib = loadTempMaterialLibrary @"{mat_path}"
-                        for i = 1 to lib.count do (
-                            if lib[i].name == "{old_name}" then (
-                                lib[i].name = "{new_name}"
-                                exit
-                            )
-                        )
-                        saveTempMaterialLibrary lib @"{mat_path}"
-                        true
-                    ) catch (
-                        false
-                    )
-                    '''
-
-                    result = rt.execute(ms_code)
-                    if not result:
-                        raise Exception("Failed to rename material internally via MaxScript")
-
-                    
-                    mat_dir = os.path.dirname(mat_path)
-                    new_mat_path = os.path.join(mat_dir, f"{new_name}.mat").replace("\\", "/")
-                    
-                    if os.path.exists(mat_path) and mat_path != new_mat_path:
-                       
-                        if os.path.exists(new_mat_path):
-                            os.remove(new_mat_path)
-                        os.rename(mat_path, new_mat_path)
-                        print(f"[DEBUG] Renamed .mat file: {mat_path} -> {new_mat_path}")
-
-                    
-                    thumb_found = None
-                    new_thumb = None
-                    for fname in os.listdir(mat_dir):
-                        if fname.lower().endswith(old_name.lower() + ".jpg"):
-                            thumb_found = os.path.join(mat_dir, fname).replace("\\", "/")
-                            new_thumb = os.path.join(mat_dir, fname.replace(old_name, new_name)).replace("\\", "/")
-                            if os.path.exists(new_thumb):
-                                os.remove(new_thumb)
-                            os.rename(thumb_found, new_thumb)
-                            print(f"[DEBUG] Renamed thumbnail: {thumb_found} -> {new_thumb}")
-                            break
-
-                    
-                    for item in self.material_cache:
-                        if item["mat_path"] == mat_path and item["name"] == old_name:
-                            item["name"] = new_name
-                            item["lower_name"] = new_name.lower()
-                            item["mat_path"] = new_mat_path  
-                            if new_thumb:
-                                item["thumbnail_path"] = new_thumb
-                            break
-                    
-                    from logic import save_material_db
-                    save_material_db(self.root_path, self.material_cache)
-
-                    self.load_folder(self.current_path)
-                    self.show_status_message(f"Renamed '{old_name}' -> '{new_name}'", "green")
-
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to rename material:\n{e}")
-        
-        #Delete Material On Rigth Click
+        # Delete Material
         elif is_mat and action == delete_mat_action:
-            try:
-                mat_path, mat_name = path.split("::")
-                from pymxs import runtime as rt
+            self.delete_material(*path.split("::", 1))
 
-                # User Confrim
-                confirm = QMessageBox.question(
-                    self,
-                    "Delete Material",
-                    f"Are you sure you want to delete material '{mat_name}'?",
-                    QMessageBox.Yes | QMessageBox.No
-                )
-                if confirm != QMessageBox.Yes:
-                    return
-
-                # DELETE Material WITH MAX SCRIPT
-                ms_code = f'''
-                try (
-                    local lib = loadTempMaterialLibrary @"{mat_path}"
-                    for i = lib.count to 1 by -1 do (
-                        if lib[i].name == "{mat_name}" then deleteItem lib i
-                    )
-                    saveTempMaterialLibrary lib @"{mat_path}"
-                    true
-                ) catch (
-                    false
-                )
-                '''
-                result = rt.execute(ms_code)
-                print("[DEBUG] Delete Material Result:", result)
-
-                if not result:
-                    raise Exception("MaxScript failed")
-
-                # Remove thumbnail
-                thumb_dir = os.path.dirname(mat_path)
-                thumb_found = None
-                for fname in os.listdir(thumb_dir):
-                    if fname.lower().endswith(mat_name.lower() + ".jpg"):
-                        thumb_found = os.path.join(thumb_dir, fname)
-                        break
-
-                if thumb_found and os.path.isfile(thumb_found):
-                    try:
-                        os.remove(thumb_found)
-                        print(f"[DEBUG] Thumbnail deleted: {thumb_found}")
-                    except Exception as e:
-                        print(f"[WARNING] Failed to delete thumbnail: {e}")
-
-                # Refresh
-                self.load_folder(self.current_path)
-                self.show_status_message(f"Deleted '{mat_name}' and thumbnail.", "orange")
-
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to delete material:\n{e}")
-        
-        
-        
         # Move To Folders        
         elif is_mat and action == move_action:
             QTimer.singleShot(100, self.move_selected_materials_to_folder)
             
-        #MaterialX Genration
-        elif is_mtlx_file and action == make_mtlx_action:
+        elif is_mtlx_file:
+            if action == make_mtlx_action:
                 self.create_materialx_from_file(path)
+            elif action == rename_action:
+                source = Path(path)
+                name, accepted = QInputDialog.getText(self, "Rename MaterialX", "New name:", text=source.stem)
+                if accepted and name and name != source.stem:
+                    try:
+                        name = name.strip()
+                        _check_filename(name)
+                        if name.lower().endswith(".mtlx"):
+                            name = name[:-5]
+                            _check_filename(name)
+                        target = source.with_name(f"{name}{source.suffix}")
+                        if target != source and target.exists():
+                            raise FileExistsError(f"Destination already exists: {target}")
+                        source.rename(target)
+                        self.load_folder(self.current_path)
+                    except (OSError, ValueError) as error:
+                        QMessageBox.critical(self, "Rename MaterialX", str(error))
+            elif action == delete_action:
+                confirmation = QMessageBox.question(self, "Delete MaterialX", f"Delete '{Path(path).name}'?",
+                                                    QMessageBox.Yes | QMessageBox.No)
+                if confirmation == QMessageBox.Yes:
+                    try:
+                        Path(path).unlink()
+                        self.load_folder(self.current_path)
+                    except OSError as error:
+                        QMessageBox.critical(self, "Delete MaterialX", str(error))
+
 # ==========================
 # Rename And Delete Folders
 # ==========================
@@ -2452,9 +2092,18 @@ class AssetBrowserWidget(QWidget):
         new_name, ok = QInputDialog.getText(self, "Rename Folder", "New Name:", text=old_name)
         
         if ok and new_name and new_name != old_name:
-            new_path = os.path.join(os.path.dirname(folder_path), new_name)
             try:
-                os.rename(folder_path, new_path)
+                _check_filename(new_name)
+                source = Path(folder_path)
+                self.ensure_no_active_thumbnail(source)
+                target = source.with_name(new_name)
+                if source != target and target.exists():
+                    raise FileExistsError(f"Destination already exists: {target}")
+                source.rename(target)
+                self.update_cached_paths(source, target)
+                current = Path(self.current_path)
+                if current.is_relative_to(source):
+                    self.current_path = (target / current.relative_to(source)).as_posix()
                 self.load_folder(self.current_path) 
                 self.show_status_message(f"Folder renamed to '{new_name}'", "green")
             except Exception as e:
@@ -2472,7 +2121,11 @@ class AssetBrowserWidget(QWidget):
         
         if confirm == QMessageBox.Yes:
             try:
+                self.ensure_no_active_thumbnail(folder_path)
                 shutil.rmtree(folder_path)
+                self.update_cached_paths(folder_path)
+                if Path(self.current_path).is_relative_to(Path(folder_path)):
+                    self.current_path = Path(folder_path).parent.as_posix()
                 self.load_folder(self.current_path)
                 self.show_status_message("Folder deleted.", "orange")
             except Exception as e:
@@ -2493,6 +2146,7 @@ class AssetBrowserWidget(QWidget):
 
         engine = self.active_render_engine
         allowed_classes = [c.lower() for c in self.allowed_classes.get(engine, [])]
+        root = Path(self.root_path).resolve()
 
         for item in self.material_cache:
             
@@ -2505,6 +2159,9 @@ class AssetBrowserWidget(QWidget):
                 mat_name = item["name"]
                 mat_path = item["mat_path"]
                 thumbnail_path = item["thumbnail_path"]
+                resolved = Path(mat_path).resolve()
+                if not resolved.is_relative_to(root) or not resolved.is_file():
+                    continue
 
                 mat_class = self.material_class_cache.get(mat_path.lower(), "unknown")
                 if mat_class.lower() != "unknown" and mat_class.lower() not in allowed_classes:

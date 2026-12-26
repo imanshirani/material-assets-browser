@@ -12,7 +12,7 @@ if script_dir in sys.path:
 sys.path.insert(0, script_dir)
 
 
-modules_to_clear = ["style", "logic", "ui", "loader_utils", "constants", "settings_dialog", "TagManagerDialog"]
+modules_to_clear = ["style", "logic", "ui", "loader_utils", "constants", "settings_dialog", "TagManagerDialog", "octane_thumbnails"]
 for mod in modules_to_clear:
     if mod in sys.modules:
         del sys.modules[mod]

@@ -62,29 +62,61 @@ def save_config(config):
 # Material Database Load & Save 
 # ==========================
 def load_material_db(root_path):
-    import json
-    import os
+    from pathlib import Path
+
+    root = Path(root_path).resolve()
     db_path = os.path.join(root_path, "material_db.json").replace("\\", "/")
     if os.path.exists(db_path):
         try:
             with open(db_path, 'r', encoding='utf-8') as f:
-                return json.load(f)
+                records = json.load(f)
+            for record in records:
+                for field in ('mat_path', 'thumbnail_path'):
+                    if not record.get(field):
+                        continue
+                    path = Path(record[field])
+                    if path.is_absolute() and not path.resolve().is_relative_to(root):
+                        matches = [i for i, part in enumerate(path.parts[:-1])
+                                   if part.casefold() == root.name.casefold()]
+                        if matches:
+                            candidate = root.joinpath(*path.parts[matches[-1] + 1:])
+                            if candidate.exists() or not path.exists():
+                                path = candidate
+                    record[field] = (root / path).resolve().as_posix()
+            return records
         except Exception as e:
             print(f"[ERROR] Could not load material DB: {e}")
     return [] 
 
 def save_material_db(root_path, db_data):
-    import json
-    import os
+    from pathlib import Path
+    from tempfile import NamedTemporaryFile
+
+    root = Path(root_path).resolve()
     db_path = os.path.join(root_path, "material_db.json").replace("\\", "/")
+    pending = None
     try:
-        with open(db_path, 'w', encoding='utf-8') as f:
-            json.dump(db_data, f, indent=4, ensure_ascii=False)
+        records = []
+        for source in db_data:
+            record = dict(source)
+            for field in ('mat_path', 'thumbnail_path'):
+                if record.get(field):
+                    path = (root / record[field]).resolve()
+                    if path.is_relative_to(root):
+                        record[field] = path.relative_to(root).as_posix()
+            records.append(record)
+        with NamedTemporaryFile(mode='w', encoding='utf-8', dir=root, delete=False) as f:
+            pending = Path(f.name)
+            json.dump(records, f, indent=4, ensure_ascii=False)
+        pending.replace(db_path)
         print(f"[SUCCESS] Material DB saved to: {db_path}")
         return True
     except Exception as e:
         print(f"[ERROR] Could not save material DB: {e}")
         return False
+    finally:
+        if pending:
+            pending.unlink(missing_ok=True)
     
 # ==========================
 # ThumbnailProgressDialog 
