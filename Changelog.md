@@ -2,6 +2,23 @@
 
 All notable changes to the **Material Asset Browser** will be documented in this file.
 
+## [0.0.23] - 2026-12-25 🚀 Release
+
+
+### ✨ Thumbnail rendering
+
+- Render thumbnails with saved preview scenes in a separate 3ds Max Batch process. Consecutive materials using the same scene share a single load.
+- Run one warm-up render after loading the Octane scene so saved thumbnails use the correct camera framing.
+- Report render failures and stop automatically re-queuing failed thumbnails when the batch ends.
+
+### Library and viewport fixes
+
+- Protect existing material and thumbnail files during rename and move, and keep move destinations within the material root.
+- Update search entries after moves, renames, and deletes. Store paths relative to the library root so tags can travel with the library.
+- Use the viewport under the pointer when assigning materials by drag and drop. Report assignment errors for missing materials and empty selections.
+- Match OpenPBR maps by their filename suffixes to keep names such as `brushed_metal_albedo` out of the Metalness slot.
+- Enable Rename and Delete for MaterialX files.
+
 ## [0.0.22] - 2026-08-13 🚀 Release
 
 ### ✨ New Features
