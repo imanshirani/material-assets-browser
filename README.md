@@ -9,6 +9,8 @@ Developed by: Iman Shirani
 ![PySide6](https://img.shields.io/badge/GUI-PySide6-41CD52?style=flat-square&logo=qt&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-purple?style=flat-square)
 ![Version](https://img.shields.io/badge/version-0.0.23-orange)
+[![Downloads](https://img.shields.io/github/downloads/imanshirani/material-assets-browser/total?label=downloads&color=red)](https://github.com/imanshirani/material-assets-browser/releases/latest)
+
 
 
 A powerful and flexible material library manager for 3ds Max, supporting multiple render engines and modern material standards like MaterialX. This script is designed to speed up the workflow for 3D artists.
